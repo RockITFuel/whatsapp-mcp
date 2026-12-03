@@ -91,6 +91,10 @@ func NewMessageStore() (*MessageStore, error) {
 	}
 
 	store := &MessageStore{db: db}
+	if err := store.initReplyColumn(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to migrate reply_to_id column: %v", err)
+	}
 	if err := store.initPolls(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to create poll tables: %v", err)
@@ -179,6 +183,65 @@ func (store *MessageStore) GetChats() (map[string]time.Time, error) {
 	}
 
 	return chats, nil
+}
+
+// initReplyColumn adds reply_to_id to messages when migrating an existing store.
+func (store *MessageStore) initReplyColumn() error {
+	rows, err := store.db.Query("PRAGMA table_info(messages)")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == "reply_to_id" {
+			return nil
+		}
+	}
+	_, err = store.db.Exec("ALTER TABLE messages ADD COLUMN reply_to_id TEXT")
+	return err
+}
+
+// StoreReplyTo records which message id a stored message replies to.
+func (store *MessageStore) StoreReplyTo(id, chatJID, replyToID string) error {
+	if replyToID == "" {
+		return nil
+	}
+	_, err := store.db.Exec(
+		"UPDATE messages SET reply_to_id = ? WHERE id = ? AND chat_jid = ?",
+		replyToID, id, chatJID,
+	)
+	return err
+}
+
+// extractReplyToID returns the quoted message's stanza ID when msg is a reply.
+func extractReplyToID(msg *waProto.Message) string {
+	if msg == nil {
+		return ""
+	}
+	contexts := []*waProto.ContextInfo{
+		msg.GetExtendedTextMessage().GetContextInfo(),
+		msg.GetImageMessage().GetContextInfo(),
+		msg.GetVideoMessage().GetContextInfo(),
+		msg.GetAudioMessage().GetContextInfo(),
+		msg.GetDocumentMessage().GetContextInfo(),
+		msg.GetStickerMessage().GetContextInfo(),
+		msg.GetContactMessage().GetContextInfo(),
+		msg.GetLocationMessage().GetContextInfo(),
+	}
+	for _, ctx := range contexts {
+		if ctx != nil && ctx.GetStanzaID() != "" {
+			return ctx.GetStanzaID()
+		}
+	}
+	return ""
 }
 
 // Extract text content from a message
@@ -315,6 +378,11 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		return false, fmt.Sprintf("Error sending message: %v", err), ""
 	}
 	storeOwnSend(client, messageStore, recipientJID, resp, req.Message, media)
+	if req.ReplyTo != "" {
+		if err := messageStore.StoreReplyTo(resp.ID, recipientJID.String(), req.ReplyTo); err != nil {
+			fmt.Printf("Failed to store reply_to_id of sent message: %v\n", err)
+		}
+	}
 
 	// The id lets the caller edit, delete, react to or quote what it just sent.
 	return true, fmt.Sprintf("Message sent to %s (id %s)", req.Recipient, resp.ID), resp.ID
@@ -407,6 +475,11 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	if err != nil {
 		logger.Warnf("Failed to store message: %v", err)
 	} else {
+		if replyToID := extractReplyToID(msg.Message); replyToID != "" {
+			if rerr := messageStore.StoreReplyTo(msg.Info.ID, chatJID, replyToID); rerr != nil {
+				logger.Warnf("Failed to store reply_to_id: %v", rerr)
+			}
+		}
 		// Log message reception
 		timestamp := msg.Info.Timestamp.Format("2006-01-02 15:04:05")
 		direction := "←"
@@ -1156,6 +1229,9 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				if err != nil {
 					logger.Warnf("Failed to store history message: %v", err)
 				} else {
+					if replyToID := extractReplyToID(msg.Message.GetMessage()); replyToID != "" {
+						_ = messageStore.StoreReplyTo(msgID, chatJID, replyToID)
+					}
 					syncedCount++
 					// Log successful message storage
 					if mediaType != "" {
