@@ -16,6 +16,7 @@ from whatsapp import (
     send_file as whatsapp_send_file,
     send_poll as whatsapp_send_poll,
     get_poll_results as whatsapp_get_poll_results,
+    resync_polls as whatsapp_resync_polls,
     send_audio_message as whatsapp_audio_voice_message,
     download_media as whatsapp_download_media,
     reply_to_message as whatsapp_reply_to_message,
@@ -224,15 +225,30 @@ def send_poll(
 def get_poll_results(chat_jid: str, poll_id: Optional[str] = None) -> Dict[str, Any]:
     """Get a WhatsApp poll's results: votes and voters per option.
 
+    Supports both group JIDs and 1:1 chats across phone-number JID / LID aliases.
+
     Args:
-        chat_jid: The chat the poll is in (a group JID like "123456789@g.us")
+        chat_jid: The chat the poll is in (e.g. "123456789@g.us", "31612345678@s.whatsapp.net", or a LID JID)
         poll_id: Optional message ID of the poll; default the latest poll in the chat
 
     Returns:
         The question, each option with its vote count and voters, and the number of voters.
-        Only votes cast after the bridge learned of the poll are known.
+        Votes decoded live or recovered via resync_polls/history sync are included.
     """
     return whatsapp_get_poll_results(chat_jid, poll_id)
+
+@mcp.tool()
+def resync_polls(chat_jid: str, count: int = 50) -> Dict[str, Any]:
+    """Request an on-demand history sync for a chat to recover poll creations and votes.
+
+    Args:
+        chat_jid: The chat JID (phone-number JID, LID JID, or group JID)
+        count: Number of messages before the latest known message to request (1-100, default 50)
+
+    Returns:
+        Sync summary with counts of conversations, polls, and votes ingested.
+    """
+    return whatsapp_resync_polls(chat_jid, count)
 
 @mcp.tool()
 def list_calls(
