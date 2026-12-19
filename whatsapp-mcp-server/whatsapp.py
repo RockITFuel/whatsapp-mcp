@@ -865,23 +865,68 @@ def send_album(recipient: str, media_paths: List[str], caption: Optional[str] = 
     return _bridge_post("album", {"recipient": recipient, "media_paths": media_paths, "caption": caption or ""})
 
 
+def _chat_jids(chat_jid: str) -> List[str]:
+    """Every JID form for a chat (phone JID and LID peer for 1:1 chats), deduplicated in order."""
+    jids: List[str] = [chat_jid]
+    person = directory().resolve(chat_jid)
+    if person:
+        if person.phone_number:
+            pn_jid = f"{person.phone_number}@s.whatsapp.net"
+            if pn_jid not in jids:
+                jids.append(pn_jid)
+        if person.lid:
+            lid_jid = f"{person.lid}@lid"
+            if lid_jid not in jids:
+                jids.append(lid_jid)
+    return jids
+
+
 def get_poll_results(chat_jid: str, poll_id: Optional[str] = None) -> Dict[str, Any]:
     """The poll (the latest in the chat unless poll_id is given) with the votes per option."""
     conn = sqlite3.connect(MESSAGES_DB_PATH)
     try:
         cursor = conn.cursor()
+        chat_jids = _chat_jids(chat_jid)
+        placeholders = ",".join("?" * len(chat_jids))
         if poll_id:
-            cursor.execute("SELECT id, question, options, multiple, created_at FROM polls WHERE chat_jid = ? AND id = ?", (chat_jid, poll_id))
+            cursor.execute(
+                f"SELECT id, chat_jid, question, options, multiple, created_at FROM polls WHERE chat_jid IN ({placeholders}) AND id = ? LIMIT 1",
+                (*chat_jids, poll_id),
+            )
+            row = cursor.fetchone()
+            if not row:
+                cursor.execute(
+                    "SELECT id, chat_jid, question, options, multiple, created_at FROM polls WHERE id = ? LIMIT 1",
+                    (poll_id,),
+                )
+                row = cursor.fetchone()
         else:
-            cursor.execute("SELECT id, question, options, multiple, created_at FROM polls WHERE chat_jid = ? ORDER BY created_at DESC LIMIT 1", (chat_jid,))
-        row = cursor.fetchone()
+            cursor.execute(
+                f"SELECT id, chat_jid, question, options, multiple, created_at FROM polls WHERE chat_jid IN ({placeholders}) ORDER BY created_at DESC LIMIT 1",
+                tuple(chat_jids),
+            )
+            row = cursor.fetchone()
         if not row:
             return {"error": "No poll found"}
-        found_id, question, options_json, multiple, created_at = row
+        found_id, found_chat_jid, question, options_json, multiple, created_at = row
         options = json.loads(options_json)
-        cursor.execute("SELECT voter, options, voted_at FROM poll_votes WHERE poll_id = ? AND chat_jid = ? ORDER BY voted_at", (found_id, chat_jid))
-        votes = [{"voter": voter, "options": json.loads(chosen), "voted_at": voted_at} for voter, chosen, voted_at in cursor.fetchall()]
-        counted = [vote for vote in votes if vote["options"]]
+        vote_jids = list(dict.fromkeys([*chat_jids, *_chat_jids(found_chat_jid)]))
+        vote_placeholders = ",".join("?" * len(vote_jids))
+        cursor.execute(
+            f"SELECT voter, options, voted_at FROM poll_votes WHERE poll_id = ? AND chat_jid IN ({vote_placeholders}) ORDER BY voted_at",
+            (found_id, *vote_jids),
+        )
+        by_voter: Dict[str, Dict[str, Any]] = {}
+        for voter, chosen, voted_at in cursor.fetchall():
+            person = directory().resolve(voter)
+            voter_key = person.jid if person else voter
+            voter_label = directory().name(voter) or voter
+            by_voter[voter_key] = {
+                "voter": voter_label,
+                "options": json.loads(chosen),
+                "voted_at": voted_at,
+            }
+        counted = [vote for vote in by_voter.values() if vote["options"]]
         return {
             "poll_id": found_id,
             "question": question,
@@ -896,6 +941,21 @@ def get_poll_results(chat_jid: str, poll_id: Optional[str] = None) -> Dict[str, 
         }
     finally:
         conn.close()
+
+
+def resync_polls(chat_jid: str, count: int = 50) -> Dict[str, Any]:
+    """Ask the bridge to request an on-demand history sync for a chat so missed poll updates are decoded."""
+    try:
+        response = requests.post(
+            f"{WHATSAPP_API_BASE_URL}/polls/resync",
+            json={"chat_jid": chat_jid, "count": count},
+            timeout=30,
+        )
+        return response.json()
+    except requests.RequestException as e:
+        return {"success": False, "message": f"Request error: {str(e)}"}
+    except ValueError:
+        return {"success": False, "message": f"Error: HTTP {response.status_code} - {response.text}"}
 
 
 def _parse_time(value: Optional[str], name: str) -> Optional[datetime]:

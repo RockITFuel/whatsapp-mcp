@@ -896,6 +896,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	registerActionRoutes(client, messageStore)
 	registerGroupRoutes(client)
 	registerCallRoutes(client, messageStore)
+	registerPollRoutes(client, messageStore)
 
 	// Start the server
 	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)
@@ -1149,10 +1150,13 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 // Handle history sync events
 func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, historySync *events.HistorySync, logger waLog.Logger) {
-	fmt.Printf("Received history sync event with %d conversations\n", len(historySync.Data.Conversations))
+	syncType := historySync.Data.GetSyncType().String()
+	fmt.Printf("Received history sync event (%s) with %d conversations\n", syncType, len(historySync.Data.Conversations))
 	storeCallLogs(client, messageStore, historySync.Data.GetCallLogRecords(), logger)
 
 	syncedCount := 0
+	pollsSynced := 0
+	votesSynced := 0
 	for _, conversation := range historySync.Data.Conversations {
 		// Parse JID from the conversation
 		if conversation.ID == nil {
@@ -1194,6 +1198,13 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 			for _, msg := range messages {
 				if msg == nil || msg.Message == nil {
 					continue
+				}
+
+				if storedPoll, storedVotes := handleHistoryPollMessage(client, messageStore, chatJID, msg.Message, logger); storedPoll || storedVotes > 0 {
+					if storedPoll {
+						pollsSynced++
+					}
+					votesSynced += storedVotes
 				}
 
 				// Extract text content or media caption
@@ -1277,7 +1288,14 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		}
 	}
 
-	fmt.Printf("History sync complete. Stored %d messages.\n", syncedCount)
+	fmt.Printf("History sync (%s) complete. Stored %d messages, %d polls, %d votes.\n", syncType, syncedCount, pollsSynced, votesSynced)
+	notifyPollSyncWaiters(pollSyncSummary{
+		SyncType:      syncType,
+		Conversations: len(historySync.Data.Conversations),
+		Messages:      syncedCount,
+		PollsSynced:   pollsSynced,
+		VotesSynced:   votesSynced,
+	})
 }
 
 // Request history sync from the server
